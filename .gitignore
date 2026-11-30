@@ -1,0 +1,24 @@
+# Build output
+/build/
+/dist/
+*.o
+*.obj
+*.pdb
+*.ilk
+
+# Release archives
+*.zip
+*.7z
+
+# Runtime logs
+*.log
+
+# Local registry backups / dumps
+*.reg
+
+# OS / editor cruft
+Thumbs.db
+desktop.ini
+.vscode/
+*.user
+*.suo
