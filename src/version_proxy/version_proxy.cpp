@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 2sulraw
+//
 // discord_hook.dll - per-process UDP voice proxy for Discord (injected via injector.exe)
 //
 // Injected into Discord.exe at runtime. Patches sendto / recvfrom / WSASendMsg in EVERY

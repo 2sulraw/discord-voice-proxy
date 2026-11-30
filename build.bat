@@ -1,4 +1,7 @@
 @echo off
+rem SPDX-License-Identifier: GPL-3.0-or-later
+rem Copyright (C) 2026 2sulraw
+rem
 rem Build Discord Voice Proxy: hook DLL + injector + control panel.
 rem Requires a MinGW-w64 toolchain (LLVM-MinGW or mingw-w64) with g++ on PATH,
 rem or set MINGW_BIN to the toolchain's bin folder.

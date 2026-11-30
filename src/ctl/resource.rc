@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 2sulraw
+
 #include <windows.h>
 
 1 24 "app.manifest"

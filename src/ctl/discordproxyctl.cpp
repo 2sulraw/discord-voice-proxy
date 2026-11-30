@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 2sulraw
+//
 // discord-voice-proxy.exe - low-resource native Win32 control panel for the Discord voice hook.
 //
 // Controls the injected discord_hook.dll through HKCU\Software\DiscordVoiceProxy:

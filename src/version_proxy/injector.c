@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 2sulraw
+//
 // injector.exe - loads discord_hook.dll into the running Discord.exe process.
 // Usage: injector.exe [dll_path] [pid]
 #include <windows.h>

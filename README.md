@@ -124,3 +124,21 @@ g++ -O2 -mwindows -static -s -o discord-voice-proxy.exe src\ctl\discordproxyctl.
 
 This project is provided as-is, without warranty. Use it only with proxies you control and
 in compliance with Discord's Terms of Service.
+
+## License
+
+Discord Voice Proxy — Copyright (C) 2026 2sulraw
+
+This program is free software: you can redistribute it and/or modify it under the terms of
+the GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with this program.
+If not, see <https://www.gnu.org/licenses/>.
+
+Forks are welcome. If you distribute a modified version, keep this copyright notice, mark
+your changes, and license the whole work under the GPL-3.0-or-later.
