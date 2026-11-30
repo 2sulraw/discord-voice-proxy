@@ -1,8 +1,7 @@
 # Discord Voice Proxy
 
-A lightweight, Discord-only voice proxy for Windows. It routes Discord's voice traffic
-(TCP signalling + UDP media) through a local or remote proxy **without** a system-wide
-TUN adapter and without touching any other application.
+A lightweight, Discord-only voice proxy for Windows. It routes Discord's voice traffic through a local or remote proxy **without** a system-wide
+TUN adapter and without touching any other application (For example using v2ray proxy).
 
 The official Discord client runs voice networking in a **renderer process** and uses
 Chromium/WebRTC sockets (`WSASendTo` / `WSARecvFrom`) for media, so this project injects a
