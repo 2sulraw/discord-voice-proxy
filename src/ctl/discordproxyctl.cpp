@@ -56,13 +56,14 @@ static char g_logPath[MAX_PATH];
 #define IDC_TGT_NORMAL  1030
 #define IDC_TGT_PHOENIX 1031
 #define IDC_HELPBTN     1008
+#define IDC_TUNNEL      1009
 #define IDD_HELP        2000
 #define IDC_HELP_TEXT   2001
 #define IDC_HELP_QUICK  2002
 #define TIMER_ID 1
 #define WM_RESTARTED (WM_APP + 1)
 
-static HWND hInject, hToggle, hRestart, hAuto, hTcp, hUdp, hLog;
+static HWND hInject, hToggle, hRestart, hAuto, hTcp, hUdp, hTunnel, hLog;
 static HWND hTgtNormal, hTgtPhoenix;
 static HWND hStDiscord, hStHook, hStMaster, hStInfo;
 static HWND hFromHost, hFromPort, hToHost, hToPort, hSocksHost, hSocksPort, hApply, hReset;
@@ -302,6 +303,7 @@ static void Refresh(HWND hwnd) {
     SetChecked(hTgtPhoenix, g_target == 1);
     SetChecked(hTcp, RegGet("TcpRewrite", 1) != 0);
     SetChecked(hUdp, RegGet("UdpRelay", 1) != 0);
+    SetChecked(hTunnel, RegGet("TcpTunnel", 1) != 0);
 
     std::string tail = ReadTail();
     if (tail != g_lastLog) {
@@ -380,7 +382,19 @@ static DWORD WINAPI RestartThread(LPVOID param) {
     Sleep(1800);
     STARTUPINFOA si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
     PROCESS_INFORMATION pi;
-    if (CreateProcessA(launch, 0, 0, 0, 0, 0, 0, 0, &si, &pi)) {
+    // Route Chromium's own network stack (UI/API/gateway/CDN) through the SOCKS proxy.
+    // Chromium ignores our getaddrinfo hook, so without this the main window dials the
+    // poisoned/DPI-reset discord.com directly and stays blank.
+    char cmd[MAX_PATH + 160];
+    if (RegGet("Enabled", 1)) {
+        char socksHost[64]; RegGetStr("SocksHost", socksHost, sizeof(socksHost), "127.0.0.1");
+        snprintf(cmd, sizeof(cmd), "\"%s\" --proxy-server=socks5://%s:%lu",
+                 launch, socksHost, (unsigned long)RegGet("SocksPort", 10952));
+    } else {
+        snprintf(cmd, sizeof(cmd), "\"%s\"", launch);
+    }
+    cmd[sizeof(cmd) - 1] = 0;
+    if (CreateProcessA(launch, cmd, 0, 0, 0, 0, 0, 0, &si, &pi)) {
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
     Sleep(6000);
@@ -420,14 +434,16 @@ static void BuildUI(HWND hwnd) {
                BS_AUTOCHECKBOX, 14, 176, 560, 22, hwnd, IDC_TCP);
     hUdp  = Mk("BUTTON", "Voice media via SOCKS5 (UDP relay)",
                BS_AUTOCHECKBOX, 14, 200, 560, 22, hwnd, IDC_UDP);
+    hTunnel = Mk("BUTTON", "Discord updates via proxy (update/CDN TCP tunnel through Discord proxy)",
+                 BS_AUTOCHECKBOX, 14, 224, 560, 22, hwnd, IDC_TUNNEL);
 
-    hStInfo = Mk("STATIC", "", SS_LEFT, 14, 226, 560, 18, hwnd, IDC_ST_INFO);
+    hStInfo = Mk("STATIC", "", SS_LEFT, 14, 250, 560, 18, hwnd, IDC_ST_INFO);
 
     // ---- Proxy settings group ----
     Mk("BUTTON", "Proxy settings  (registry: HKCU\\Software\\DiscordVoiceProxy)",
-       BS_GROUPBOX, 10, 248, 574, 158, hwnd, 0);
+       BS_GROUPBOX, 10, 272, 574, 158, hwnd, 0);
 
-    int ly = 270, hostx = 270, portx = 452;
+    int ly = 294, hostx = 270, portx = 452;
     Mk("STATIC", "Discord proxy  (TCP address Discord dials)", SS_LEFT, 24, ly + 4, 240, 18, hwnd, 0);
     Mk("STATIC", "host:", SS_LEFT, hostx, ly + 4, 34, 18, hwnd, 0);
     hFromHost  = Mk("EDIT", "", WS_BORDER | ES_AUTOHSCROLL, hostx + 36, ly, 118, 22, hwnd, IDC_FROMHOST);
@@ -448,24 +464,27 @@ static void BuildUI(HWND hwnd) {
     Mk("STATIC", "port:", SS_LEFT, portx, ly + 4, 34, 18, hwnd, 0);
     hSocksPort = Mk("EDIT", "", WS_BORDER | ES_AUTOHSCROLL | ES_NUMBER, portx + 36, ly, 74, 22, hwnd, IDC_SOCKSPORT);
 
-    hApply = Mk("BUTTON", "Apply proxy settings", BS_PUSHBUTTON, 24, 364, 160, 28, hwnd, IDC_APPLY);
-    hReset = Mk("BUTTON", "Reset defaults",       BS_PUSHBUTTON, 192, 364, 140, 28, hwnd, IDC_RESET);
-    Mk("BUTTON", "Instructions...",               BS_PUSHBUTTON, 360, 364, 150, 28, hwnd, IDC_HELPBTN);
+    hApply = Mk("BUTTON", "Apply proxy settings", BS_PUSHBUTTON, 24, 388, 160, 28, hwnd, IDC_APPLY);
+    hReset = Mk("BUTTON", "Reset defaults",       BS_PUSHBUTTON, 192, 388, 140, 28, hwnd, IDC_RESET);
+    Mk("BUTTON", "Instructions...",               BS_PUSHBUTTON, 360, 388, 150, 28, hwnd, IDC_HELPBTN);
 
-    Mk("STATIC", "Runtime log:", SS_LEFT, 14, 416, 200, 18, hwnd, 0);
+    Mk("STATIC", "Runtime log:", SS_LEFT, 14, 440, 200, 18, hwnd, 0);
     hLog = Mk("EDIT", "", WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-              14, 436, 550, 318, hwnd, IDC_LOG);
+              14, 460, 550, 318, hwnd, IDC_LOG);
     SendMessageA(hLog, WM_SETFONT, (WPARAM)hMono, TRUE);
 }
 
 static const char* QUICK_TEXT =
-"Quick setup - one proxy that supports UDP (e.g. a single SOCKS5 port):\r\n"
+"Quick setup - one SOCKS5 proxy that supports UDP:\r\n"
 "  1) Put that host:port in \"Media SOCKS5\" and in \"Discord proxy\".\r\n"
 "  2) Leave \"Voice HTTP proxy\" at its default.\r\n"
 "     (It is ignored when TCP rewrite is off.)\r\n"
 "  3) Turn OFF \"Voice gateway via HTTP proxy (TCP rewrite)\".\r\n"
-"  4) Make sure Discord itself is set to use that same proxy for TCP.\r\n"
-"Then click \"Apply proxy settings\". Done.";
+"  4) Click \"Apply proxy settings\".\r\n"
+"  5) Click \"Restart Discord\" - it launches Discord with\r\n"
+"     --proxy-server=socks5://<Media SOCKS5>, so the UI/API/gateway/CDN go\r\n"
+"     through the proxy too (fixes a blank window stuck on \"Starting\").\r\n"
+"     The Discord shortcut carries the same flag for normal launches.";
 
 static const char* HELP_TEXT =
 "How the three proxy fields work\r\n"
@@ -520,7 +539,36 @@ static const char* HELP_TEXT =
 "Example values (a VPN client's HTTP proxy + Hysteria):\r\n"
 "  Discord proxy    127.0.0.1:10810  (HTTP proxy Discord dials for TCP)\r\n"
 "  Voice HTTP proxy 127.0.0.1:10953  (e.g. Hysteria HTTP, allows port 2083)\r\n"
-"  Media SOCKS5     127.0.0.1:10952  (e.g. Hysteria SOCKS5, UDP relay)\r\n";
+"  Media SOCKS5     127.0.0.1:10952  (e.g. Hysteria SOCKS5, UDP relay)\r\n"
+"\r\n"
+"Discord updates\r\n"
+"===============\r\n"
+"Discord's updater (updater.node) downloads from updates.discord.com and\r\n"
+"*.discordapp.net DIRECTLY, ignoring Discord's own proxy - this is why updates\r\n"
+"fail in filtered countries even when chat/voice work. When 'Discord updates\r\n"
+"via proxy' is ticked, the hook tunnels those direct TCP connections through\r\n"
+"the 'Discord proxy' endpoint (SOCKS5 CONNECT, or HTTP CONNECT if it is an\r\n"
+"HTTP proxy). Update hostnames are resolved to 127.0.0.1 and a local :443\r\n"
+"sink recovers the real host from the TLS SNI, so the tunnel still works when\r\n"
+"local DNS returns a poisoned/private IP and regardless of which connect API\r\n"
+"the updater uses (the proxy resolves the real hostname). Only update/CDN\r\n"
+"hosts are tunneled; all other Discord TCP is untouched.\r\n"
+"So: just make sure 'Discord proxy' points to the proxy that works when your\r\n"
+"VPN is OFF (e.g. your Hysteria SOCKS5), and updates download without a VPN.\r\n"
+"\r\n"
+"Discord UI / main window (blank or stuck on 'Starting')\r\n"
+"======================================================\r\n"
+"Discord's main window, API and CDN load from discord.com, which is\r\n"
+"DNS-poisoned (e.g. 10.10.34.36) or DPI-reset in filtered countries.\r\n"
+"Chromium's network stack uses its own async DNS and ignores the hook's\r\n"
+"getaddrinfo rewrite, so that traffic never reaches the tunnel and the\r\n"
+"window stays blank. The fix is to point Chromium itself at the SOCKS5 proxy:\r\n"
+"'Restart Discord' launches it with\r\n"
+"  --proxy-server=socks5://<Media SOCKS5>\r\n"
+"which routes the UI/API/gateway/CDN through the proxy (remote DNS, QUIC off).\r\n"
+"To make normal shortcut launches work too, add the same switch to the\r\n"
+"shortcut's target arguments, e.g.:\r\n"
+"  Discord.exe --processStart Discord.exe --proxy-server=socks5://127.0.0.1:10952\r\n";
 
 static HFONT g_helpBold = NULL;
 static INT_PTR CALLBACK HelpProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -564,6 +612,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         RegSet("Enabled",    RegGet("Enabled", 1) != 0 ? 1 : 0);
         RegSet("TcpRewrite", RegGet("TcpRewrite", 1) != 0 ? 1 : 0);
         RegSet("UdpRelay",   RegGet("UdpRelay", 1) != 0 ? 1 : 0);
+        RegSet("TcpTunnel",  RegGet("TcpTunnel", 1) != 0 ? 1 : 0);
         // Auto-inject is OPT-IN: default off, persisted across runs.
         RegSet("AutoInject", RegGet("AutoInject", 0) ? 1 : 0);
         SetChecked(hAuto, RegGet("AutoInject", 0) != 0);
@@ -608,6 +657,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RegSet("TcpRewrite", IsChecked(hTcp) ? 1 : 0);
         } else if (id == IDC_UDP) {
             RegSet("UdpRelay", IsChecked(hUdp) ? 1 : 0);
+        } else if (id == IDC_TUNNEL) {
+            RegSet("TcpTunnel", IsChecked(hTunnel) ? 1 : 0);
         } else if (id == IDC_AUTO) {
             RegSet("AutoInject", IsChecked(hAuto) ? 1 : 0);
         } else if (id == IDC_TGT_NORMAL) {
@@ -639,7 +690,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lp;
         mm->ptMinTrackSize.x = 600;
-        mm->ptMinTrackSize.y = 790;
+        mm->ptMinTrackSize.y = 814;
         return 0;
     }
     case WM_DESTROY:
@@ -665,7 +716,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     wc.hIcon = LoadIcon(0, IDI_APPLICATION);
     RegisterClassA(&wc);
 
-    RECT r = { 0, 0, 600, 768 };
+    RECT r = { 0, 0, 600, 792 };
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     HWND hwnd = CreateWindowA("DiscordVoiceProxyCtl", "Discord Voice Proxy",
                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,

@@ -12,6 +12,15 @@ small hook DLL into **every** `Discord.exe` process and patches the socket APIs 
 - Discord-only: no TUN, no system proxy changes, no other processes affected.
 - TCP voice gateway rewrite (`connect` / `WSAConnect`).
 - UDP voice media relay through a SOCKS5 proxy (`UDP ASSOCIATE`).
+- **Discord updates through the proxy**: the updater (`updater.node`) dials
+  `updates.discord.com` / `*.discordapp.net` directly and ignores Discord's own proxy, so the
+  hook tunnels those direct TCP connections through the **Discord proxy** (SOCKS5 or HTTP
+  CONNECT), letting updates download without a VPN.
+- **Discord UI through the proxy**: the main window/API load from `discord.com`, which is
+  DNS-poisoned or DPI-reset in filtered countries. Chromium uses its own async DNS and ignores
+  the hook, so **Restart Discord** launches the client with
+  `--proxy-server=socks5://<Media SOCKS5>`. Add the same switch to the shortcut to fix normal
+  launches (the root launcher forwards it).
 - Works with the **official Discord** client and **Discord Phoenix**.
 - Low resource use (native Win32 control panel, no Electron/Node).
 - All endpoints editable in the UI and persisted in the registry.
@@ -64,6 +73,19 @@ send that connection to a different proxy that allows 2083.
   you join a call).
 - UDP packets addressed to public IPv4 destinations are sent to a local loopback relay
   (`127.0.0.1:17890+`), which forwards them through the SOCKS5 proxy using `UDP ASSOCIATE`.
+- TCP connections to update hosts (`updates.discord.com`, `*.discordapp.net`) are tunneled
+  through the Discord proxy. `getaddrinfo`/`GetAddrInfoW` results for those hosts are
+  rewritten to `127.0.0.1` — local DNS often returns a poisoned private IP (e.g. `10.x`) —
+  so whatever API the updater connects with (`connect`, `WSAConnect`, `ConnectEx`, plain or
+  overlapped) reaches a loopback sink on `127.0.0.1:443`. The sink reads the TLS SNI to learn
+  the real hostname, opens a SOCKS5/HTTP `CONNECT` tunnel to `host:443` (the proxy resolves
+  DNS remotely), and pumps the bytes (handling partial and non-blocking sends, so large
+  packages transfer intact).
+- The rest of Chromium's TCP (main window, API, gateway, CDN) is routed by pointing Chromium
+  at the SOCKS5 proxy directly with `--proxy-server` (set by **Restart Discord** and the
+  shortcut). This is required because Chromium's own async resolver bypasses the hook's
+  `getaddrinfo` rewrite, so the poisoned `discord.com` would otherwise never reach the sink.
+  On a proxy, Chromium also disables QUIC/HTTP-3 automatically, falling back to TCP.
 - Configuration is re-read from the registry every second, so changes apply without
   restarting Discord.
 
@@ -85,6 +107,7 @@ Settings live in `HKCU\Software\DiscordVoiceProxy`:
 | `Enabled` | DWORD | 1 | Master switch for the hook. |
 | `TcpRewrite` | DWORD | 1 | Enable TCP connect rewrite. |
 | `UdpRelay` | DWORD | 1 | Enable UDP media relay. |
+| `TcpTunnel` | DWORD | 1 | Tunnel direct update/CDN TCP (`updates.discord.com`, `*.discordapp.net`) through the Discord proxy. |
 | `AutoInject` | DWORD | 0 | Inject automatically after a Discord restart (opt-in). |
 | `TargetClient` | DWORD | 0 | `0` = Normal Discord, `1` = Discord Phoenix. |
 | `TcpFromHost` / `TcpFromPort` | SZ / DWORD | `127.0.0.1` / `10810` | Discord proxy. |
@@ -116,6 +139,10 @@ g++ -O2 -mwindows -static -s -o discord-voice-proxy.exe src\ctl\discordproxyctl.
 - The hook acts only inside `Discord.exe` processes.
 - Only public IPv4 media destinations are relayed (LAN/loopback traffic is left alone).
 - Voice media needs SOCKS5; an HTTP proxy alone cannot carry UDP.
+- The update tunnel only handles **IPv4** and only update/CDN hosts, and relies on the
+  updater resolving through `getaddrinfo`/`GetAddrInfoW` and connecting with `connect`
+  (which the bundled `updater.node` does). Chromium's UI traffic is not handled by the hook:
+  it uses its own async resolver, so the UI is routed via `--proxy-server` instead.
 - Antivirus/EDR may flag injected DLLs. This is expected for hooking tools; build from
   source if you prefer.
 

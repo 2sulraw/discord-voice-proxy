@@ -23,6 +23,7 @@
 #include <cstdarg>
 #include <cwchar>
 #include <map>
+#include <string>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "psapi.lib")
@@ -78,6 +79,8 @@ static int (WSAAPI* real_WSARecvFrom)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD,
 static int (WSAAPI* real_connect)(SOCKET, const sockaddr*, int) = NULL;
 static int (WSAAPI* real_WSAConnect)(SOCKET, const sockaddr*, int, LPWSABUF, LPWSABUF,
                                      LPQOS, LPQOS) = NULL;
+static int (WSAAPI* real_getaddrinfo)(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*) = NULL;
+static int (WSAAPI* real_GetAddrInfoW)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*) = NULL;
 static volatile LONG g_loggedRewrite = 0;
 
 // Live kill-switches driven by HKCU\Software\DiscordVoiceProxy (refreshed once per second).
@@ -85,6 +88,23 @@ static volatile LONG g_loggedRewrite = 0;
 static volatile LONG g_enabled = 1;   // master switch
 static volatile LONG g_udpOn   = 1;   // media UDP relay
 static volatile LONG g_tcpOn   = 1;   // proxy-port rewrite (10810 -> 10953)
+static volatile LONG g_tunnelOn = 1;  // tunnel direct update/CDN TCP via the Discord proxy
+
+// ---------------- update TCP tunnel ----------------
+// Discord's updater dials updates.discord.com / *.discordapp.net *directly*, ignoring the
+// Chromium proxy. Local DNS for these hosts is often poisoned, and the updater may connect
+// with ConnectEx (which a plain connect() hook cannot see). So instead of intercepting the
+// connect we rewrite the resolved address to a per-host loopback listener (127.0.0.1:<port>)
+// inside getaddrinfo. Whatever API the app then uses - connect, WSAConnect, ConnectEx, plain
+// or overlapped - it lands on our listener, which opens a SOCKS5/HTTP CONNECT tunnel through
+// the Discord proxy to the real host:port (the proxy resolves DNS remotely).
+struct TcpDest { sockaddr_in addr; char host[256]; };
+static SOCKET g_tlsListen = INVALID_SOCKET;   // 127.0.0.1:443 update sink
+static volatile LONG g_tlsListenInit = 0;      // 0 untried, 1 initing, 2 ready, 3 failed
+static volatile LONG g_tunnelProto = 0;        // 0 unknown, 1 socks5, 2 http
+static volatile LONG g_loggedTunnel = 0;
+
+static bool EnsureReady();
 
 static bool IsPublicIPv4(unsigned long ipNet) {
     unsigned char b[4]; memcpy(b, &ipNet, 4);
@@ -118,6 +138,330 @@ static void SetDefaultAddrs() {
     SetAddr(&g_tcpFrom, "127.0.0.1", 10810);
     SetAddr(&g_tcpTo,   "127.0.0.1", 10953);
     SetAddr(&g_socksAddr, "127.0.0.1", 10952);
+}
+
+// ---------------- update host matching / DNS capture ----------------
+static bool AddrEq(const sockaddr_in& a, const sockaddr_in& b) {
+    return a.sin_family == b.sin_family && a.sin_addr.s_addr == b.sin_addr.s_addr &&
+           a.sin_port == b.sin_port;
+}
+
+static bool EndsWithI(const char* s, const char* suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && _stricmp(s + n - m, suffix) == 0;
+}
+
+// Hosts we force through the proxy tunnel. The updater uses updates.discord.com (manifest)
+// and *.discordapp.net (packages); discord.com is the main window/API, which in some networks
+// is DNS-poisoned to a private IP (e.g. 10.10.34.36) the VPN's TUN route bypasses as "LAN",
+// so the window hangs blank unless we resolve it remotely via the proxy.
+static bool IsTunnelHost(const char* h) {
+    if (!h || !*h) return false;
+    if (_stricmp(h, "discord.com") == 0) return true;
+    if (EndsWithI(h, ".discord.com")) return true;
+    if (EndsWithI(h, ".discordapp.net")) return true;
+    return false;
+}
+
+// ---------------- proxy CONNECT handshakes ----------------
+static void SetSockTimeout(SOCKET s, int ms) {
+    DWORD tv = (DWORD)ms;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+}
+
+static bool Socks5ConnectDest(SOCKET s, const sockaddr_in& dest, const char* host) {
+    char b[4] = { 5, 1, 0 };
+    if (send(s, b, 3, 0) != 3) return false;
+    if (!RecvN(s, b, 2) || b[0] != 5 || b[1] != 0) return false;
+
+    char req[512]; int n = 0;
+    req[n++] = 5; req[n++] = 1; req[n++] = 0;
+    unsigned long hostIp = 0;
+    bool hostIsNum = host && *host && inet_pton(AF_INET, host, &hostIp) == 1;
+    if (host && *host && !hostIsNum) {
+        size_t l = strlen(host);
+        if (l > 255) return false;
+        req[n++] = 3; req[n++] = (char)l; memcpy(req + n, host, l); n += (int)l;
+    } else {
+        req[n++] = 1; memcpy(req + n, &dest.sin_addr.s_addr, 4); n += 4;
+    }
+    memcpy(req + n, &dest.sin_port, 2); n += 2;
+    if (send(s, req, n, 0) != n) return false;
+
+    char r[4];
+    if (!RecvN(s, r, 4) || r[0] != 5 || r[1] != 0) return false;
+    int atyp = (unsigned char)r[3];
+    int extra;
+    if (atyp == 1) extra = 4;
+    else if (atyp == 4) extra = 16;
+    else if (atyp == 3) {
+        char l; if (!RecvN(s, &l, 1)) return false; extra = (unsigned char)l;
+    } else return false;
+    char skip[256 + 2];
+    return RecvN(s, skip, extra + 2);
+}
+
+static bool HttpConnectDest(SOCKET s, const sockaddr_in& dest, const char* host) {
+    char target[256];
+    if (host && *host) { strncpy(target, host, sizeof(target) - 1); target[sizeof(target) - 1] = 0; }
+    else inet_ntop(AF_INET, (void*)&dest.sin_addr, target, sizeof(target));
+    int port = ntohs(dest.sin_port);
+    char req[600];
+    int n = snprintf(req, sizeof(req),
+                     "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Connection: keep-alive\r\n\r\n",
+                     target, port, target, port);
+    if (n <= 0 || send(s, req, n, 0) != n) return false;
+
+    char resp[1024]; int total = 0;
+    while (total < (int)sizeof(resp) - 1) {
+        int r = recv(s, resp + total, (int)sizeof(resp) - 1 - total, 0);
+        if (r <= 0) return false;
+        total += r; resp[total] = 0;
+        if (strstr(resp, "\r\n\r\n")) break;
+    }
+    if (!strncmp(resp, "HTTP/", 5) && (strstr(resp, " 200 ") || strstr(resp, " 200\r")))
+        return true;
+    return false;
+}
+
+// Open a tunnel through the Discord proxy (g_tcpFrom) to dest, using the captured hostname
+// so the proxy resolves DNS (bypasses poisoned/filtered local DNS). Protocol is detected
+// once (SOCKS5 first, then HTTP CONNECT) and cached.
+static SOCKET OpenProxyTunnel(const sockaddr_in& dest, const char* host) {
+    LONG proto = g_tunnelProto;
+    bool trySocks = (proto == 0 || proto == 1);
+    bool tryHttp  = (proto == 0 || proto == 2);
+
+    if (trySocks) {
+        SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (up == INVALID_SOCKET) return INVALID_SOCKET;
+        SetSockTimeout(up, 8000);
+        if (connect(up, (sockaddr*)&g_tcpFrom, sizeof(g_tcpFrom)) == 0 &&
+            Socks5ConnectDest(up, dest, host)) {
+            InterlockedExchange(&g_tunnelProto, 1);
+            SetSockTimeout(up, 0); // blocking pump from here on
+            return up;
+        }
+        closesocket(up);
+        if (proto == 1) return INVALID_SOCKET; // SOCKS5 was cached; do not fall back
+    }
+
+    if (tryHttp) {
+        SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (up == INVALID_SOCKET) return INVALID_SOCKET;
+        SetSockTimeout(up, 8000);
+        if (connect(up, (sockaddr*)&g_tcpFrom, sizeof(g_tcpFrom)) == 0 &&
+            HttpConnectDest(up, dest, host)) {
+            InterlockedExchange(&g_tunnelProto, 2);
+            SetSockTimeout(up, 0); // blocking pump from here on
+            return up;
+        }
+        closesocket(up);
+    }
+    return INVALID_SOCKET;
+}
+
+// Send an entire buffer, looping over partial sends and retrying on WSAEWOULDBLOCK (the
+// app's socket may be non-blocking). Critical for multi-MB package downloads.
+static bool SendAll(SOCKET s, const char* buf, int len) {
+    int off = 0;
+    while (off < len) {
+        int n = send(s, buf + off, len - off, 0);
+        if (n > 0) { off += n; continue; }
+        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            fd_set wr; FD_ZERO(&wr); FD_SET(s, &wr);
+            timeval tv = { 30, 0 };
+            if (select(0, NULL, &wr, NULL, &tv) <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+struct TcpConn { SOCKET app; TcpDest dest; };
+
+// Minimal TLS ClientHello parser: extract the SNI hostname. reqwest/hyper keep the URL
+// hostname for TLS (and force the URL port 443); only the IP is taken from the resolver.
+// So the sink on 127.0.0.1:443 uses the SNI to recover which real host:443 to tunnel to.
+static bool ParseSni(const unsigned char* p, int n, char* out, size_t outsz) {
+    if (n < 5 || p[0] != 0x16) return false;             // TLS handshake record
+    int i = 5;                                           // skip record header
+    if (i + 4 > n || p[i] != 0x01) return false;         // ClientHello
+    int hsLen = (p[i + 1] << 16) | (p[i + 2] << 8) | p[i + 3];
+    int hsEnd = i + 4 + hsLen; if (hsEnd > n) hsEnd = n;
+    i += 4;
+    if (i + 34 > hsEnd) return false; i += 34;           // client_version(2) + random(32)
+    if (i + 1 > hsEnd) return false;
+    int sidLen = p[i]; i += 1;
+    if (i + sidLen > hsEnd) return false; i += sidLen;
+    if (i + 2 > hsEnd) return false;
+    int csLen = (p[i] << 8) | p[i + 1]; i += 2;
+    if (i + csLen > hsEnd) return false; i += csLen;
+    if (i + 1 > hsEnd) return false;
+    int compLen = p[i]; i += 1;
+    if (i + compLen > hsEnd) return false; i += compLen;
+    if (i + 2 > hsEnd) return false;
+    int extLen = (p[i] << 8) | p[i + 1]; i += 2;
+    int extEnd = i + extLen; if (extEnd > hsEnd) extEnd = hsEnd;
+    while (i + 4 <= extEnd) {
+        int type = (p[i] << 8) | p[i + 1];
+        int len = (p[i + 2] << 8) | p[i + 3];
+        i += 4;
+        if (i + len > extEnd) return false;
+        if (type == 0x0000) {                            // server_name extension
+            int j = i;
+            if (j + 2 > i + len) return false;
+            int listLen = (p[j] << 8) | p[j + 1]; j += 2;
+            int listEnd = j + listLen; if (listEnd > i + len) listEnd = i + len;
+            while (j + 3 <= listEnd) {
+                int nameType = p[j];
+                int nameLen = (p[j + 1] << 8) | p[j + 2];
+                j += 3;
+                if (j + nameLen > listEnd) return false;
+                if (nameType == 0 && nameLen > 0) {
+                    size_t cp = (size_t)nameLen; if (cp >= outsz) cp = outsz - 1;
+                    memcpy(out, p + j, cp); out[cp] = 0;
+                    return true;
+                }
+                j += nameLen;
+            }
+            return false;
+        }
+        i += len;
+    }
+    return false;
+}
+
+// One connection to 127.0.0.1:443: read the ClientHello to learn the SNI host, open a proxy
+// tunnel to host:443, replay the ClientHello, then pump both directions (partial/non-blocking
+// safe, so multi-MB package downloads transfer intact).
+static DWORD WINAPI TlsConnThread(LPVOID param) {
+    TcpConn* c = (TcpConn*)param;
+    int cap = 16384;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { closesocket(c->app); delete c; return 0; }
+
+    DWORD to = 10000;
+    setsockopt(c->app, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+    int have = 0, want = 0;
+    while (have < cap) {
+        int r = recv(c->app, buf + have, cap - have, 0);
+        if (r <= 0) break;
+        have += r;
+        if (want == 0 && have >= 5) {
+            int recLen = (((unsigned char)buf[3]) << 8) | (unsigned char)buf[4];
+            want = 5 + recLen;
+            if (want > cap) want = cap;
+        }
+        if (want > 0 && have >= want) break;
+    }
+    to = 0;
+    setsockopt(c->app, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+
+    char host[256] = { 0 };
+    if (have <= 0 || !ParseSni((const unsigned char*)buf, have, host, sizeof(host)) ||
+        !IsTunnelHost(host)) {
+        Log("[hook] tls sink: no valid tunnel SNI, closing\n");
+        free(buf); closesocket(c->app); delete c;
+        return 0;
+    }
+
+    c->dest.addr.sin_family = AF_INET;
+    c->dest.addr.sin_port = htons(443);
+    strncpy(c->dest.host, host, sizeof(c->dest.host) - 1);
+    c->dest.host[sizeof(c->dest.host) - 1] = 0;
+
+    SOCKET up = OpenProxyTunnel(c->dest.addr, c->dest.host);
+    if (up == INVALID_SOCKET) {
+        Log("[hook] tcp tunnel failed for %s\n", c->dest.host);
+        free(buf); closesocket(c->app); delete c;
+        return 0;
+    }
+    LONG id = InterlockedIncrement(&g_loggedTunnel);
+    Log("[hook] tunnel #%ld open %s:443\n", id, c->dest.host);
+
+    long toProxy = 0, toApp = 0;
+    bool ok = SendAll(up, buf, have);
+    if (ok) toProxy += have;
+
+    bool appOpen = true, upOpen = true;
+    while (ok && (appOpen || upOpen)) {
+        fd_set rd; FD_ZERO(&rd);
+        if (appOpen) FD_SET(c->app, &rd);
+        if (upOpen) FD_SET(up, &rd);
+        int n = select(0, &rd, NULL, NULL, NULL);
+        if (n == SOCKET_ERROR) break;
+        if (n == 0) continue;
+        if (appOpen && FD_ISSET(c->app, &rd)) {
+            int r = recv(c->app, buf, cap, 0);
+            if (r > 0) { ok = SendAll(up, buf, r); if (ok) toProxy += r; }
+            else if (r == 0) { appOpen = false; shutdown(up, SD_SEND); }
+            else if (WSAGetLastError() != WSAEWOULDBLOCK) { appOpen = false; shutdown(up, SD_SEND); }
+        }
+        if (upOpen && FD_ISSET(up, &rd)) {
+            int r = recv(up, buf, cap, 0);
+            if (r > 0) { ok = SendAll(c->app, buf, r); if (ok) toApp += r; }
+            else if (r == 0) { upOpen = false; shutdown(c->app, SD_SEND); }
+            else if (WSAGetLastError() != WSAEWOULDBLOCK) { upOpen = false; shutdown(c->app, SD_SEND); }
+        }
+    }
+    Log("[hook] tunnel #%ld close %s:443 to_proxy=%ld to_app=%ld ok=%d\n",
+        id, c->dest.host, toProxy, toApp, (int)ok);
+    free(buf);
+    closesocket(up);
+    closesocket(c->app);
+    delete c;
+    return 0;
+}
+
+static DWORD WINAPI TlsAcceptThread(LPVOID) {
+    for (;;) {
+        sockaddr_in from; int fl = sizeof(from);
+        SOCKET app = accept(g_tlsListen, (sockaddr*)&from, &fl);
+        if (app == INVALID_SOCKET) { Sleep(20); continue; }
+        TcpConn* c = new TcpConn;
+        c->app = app;
+        memset(&c->dest, 0, sizeof(c->dest));
+        HANDLE t = CreateThread(NULL, 0, TlsConnThread, c, 0, NULL);
+        if (t) CloseHandle(t);
+        else { closesocket(app); delete c; }
+    }
+    return 0;
+}
+
+// Start the single 127.0.0.1:443 sink once. Every update host resolves to loopback and the
+// real target is recovered from the ClientHello SNI, so one listener serves them all. If the
+// port is already taken (an earlier injected process owns the sink), that instance handles
+// the connection, so treat ADDRINUSE as ready.
+static bool EnsureTlsListener() {
+    if (g_tlsListenInit == 2) return true;
+    if (InterlockedCompareExchange(&g_tlsListenInit, 1, 0) == 0) {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        bool ok = false, inUse = false;
+        if (ls != INVALID_SOCKET) {
+            sockaddr_in a; memset(&a, 0, sizeof(a));
+            a.sin_family = AF_INET;
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            a.sin_port = htons(443);
+            if (bind(ls, (sockaddr*)&a, sizeof(a)) == 0 && listen(ls, SOMAXCONN) == 0) {
+                g_tlsListen = ls;
+                CreateThread(NULL, 0, TlsAcceptThread, NULL, 0, NULL);
+                Log("[hook] update TLS sink up on 127.0.0.1:443\n");
+                ok = true;
+            } else if (WSAGetLastError() == WSAEADDRINUSE) {
+                inUse = true;
+            }
+            if (!ok) closesocket(ls);
+        }
+        if (!ok && inUse) Log("[hook] update TLS sink already running in another process\n");
+        else if (!ok) Log("[hook] update TLS sink bind 127.0.0.1:443 FAILED\n");
+        InterlockedExchange(&g_tlsListenInit, (ok || inUse) ? 2 : 3);
+        return ok || inUse;
+    }
+    for (int i = 0; i < 300 && g_tlsListenInit == 1; i++) Sleep(10);
+    return g_tlsListenInit == 2;
 }
 
 // Establish (or re-establish) the SOCKS5 UDP ASSOCIATE. Caller holds g_lock or is init.
@@ -313,11 +657,13 @@ static void ReadConfig() {
     LONG e = RegDword("Enabled", 1) ? 1 : 0;
     LONG u = RegDword("UdpRelay", 1) ? 1 : 0;
     LONG t = RegDword("TcpRewrite", 1) ? 1 : 0;
+    LONG tu = RegDword("TcpTunnel", 1) ? 1 : 0;
     LONG oe = InterlockedExchange(&g_enabled, e);
     LONG ou = InterlockedExchange(&g_udpOn, u);
     LONG ot = InterlockedExchange(&g_tcpOn, t);
-    if (oe != e || ou != u || ot != t)
-        Log("[hook] config changed: enabled=%ld udp=%ld tcp=%ld\n", e, u, t);
+    LONG otu = InterlockedExchange(&g_tunnelOn, tu);
+    if (oe != e || ou != u || ot != t || otu != tu)
+        Log("[hook] config changed: enabled=%ld udp=%ld tcp=%ld tunnel=%ld\n", e, u, t, tu);
 
     // User-configurable endpoints.
     char fh[64], th[64], sh[64];
@@ -336,14 +682,19 @@ static void ReadConfig() {
     SetAddr(&nt, th, (unsigned short)tp);
     SetAddr(&ns, sh, (unsigned short)sp);
 
+    bool proxyChanged = (nf.sin_addr.s_addr != g_tcpFrom.sin_addr.s_addr ||
+                         nf.sin_port != g_tcpFrom.sin_port);
     bool socksChanged = (ns.sin_addr.s_addr != g_socksAddr.sin_addr.s_addr ||
                          ns.sin_port != g_socksAddr.sin_port);
+    if (proxyChanged) InterlockedExchange(&g_tunnelProto, 0); // re-detect proxy protocol
     g_tcpFrom = nf;
     g_tcpTo   = nt;
     if (socksChanged) {
         g_socksAddr = ns;
         InterlockedExchange(&g_socksDirty, 1);
     }
+    // When the Discord proxy is the same endpoint as the media SOCKS5, it is known SOCKS5.
+    if (AddrEq(nf, ns)) InterlockedExchange(&g_tunnelProto, 1);
 }
 
 static DWORD WINAPI ConfigThread(LPVOID) {
@@ -502,20 +853,68 @@ static bool RewriteProxyAddr(const sockaddr* in, sockaddr_storage* out, int* out
 }
 
 static int WSAAPI HookConnect(SOCKET s, const sockaddr* name, int namelen) {
-    if (!g_enabled || !g_tcpOn) return real_connect(s, name, namelen);
-    sockaddr_storage ss; int sl = 0;
-    if (RewriteProxyAddr(name, &ss, &sl))
-        return real_connect(s, (const sockaddr*)&ss, sl);
+    if (!g_enabled) return real_connect(s, name, namelen);
+    if (g_tcpOn) {
+        sockaddr_storage ss; int sl = 0;
+        if (RewriteProxyAddr(name, &ss, &sl))
+            return real_connect(s, (const sockaddr*)&ss, sl);
+    }
     return real_connect(s, name, namelen);
 }
 
 static int WSAAPI HookWSAConnect(SOCKET s, const sockaddr* name, int namelen,
                                  LPWSABUF cd, LPWSABUF ce, LPQOS sq, LPQOS gq) {
-    if (!g_enabled || !g_tcpOn) return real_WSAConnect(s, name, namelen, cd, ce, sq, gq);
-    sockaddr_storage ss; int sl = 0;
-    if (RewriteProxyAddr(name, &ss, &sl))
-        return real_WSAConnect(s, (const sockaddr*)&ss, sl, cd, ce, sq, gq);
+    if (!g_enabled) return real_WSAConnect(s, name, namelen, cd, ce, sq, gq);
+    if (g_tcpOn) {
+        sockaddr_storage ss; int sl = 0;
+        if (RewriteProxyAddr(name, &ss, &sl))
+            return real_WSAConnect(s, (const sockaddr*)&ss, sl, cd, ce, sq, gq);
+    }
     return real_WSAConnect(s, name, namelen, cd, ce, sq, gq);
+}
+
+// Rewrite the resolved address of update/CDN hosts to 127.0.0.1 so the updater's connection
+// reaches our :443 sink no matter which winsock API it uses (connect, WSAConnect, ConnectEx,
+// overlapped...). The URL port (443) is left to the client; the real host comes from the TLS
+// SNI. The proxy then resolves the original hostname remotely, bypassing poisoned local DNS.
+// IPv6 results become ::ffff:127.0.0.1 so a dual-stack client still reaches the IPv4 sink.
+static void RewriteOneAddr(void* ai_addr, int family, int addrlen) {
+    if (family == AF_INET && ai_addr && addrlen >= (int)sizeof(sockaddr_in)) {
+        ((sockaddr_in*)ai_addr)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (family == AF_INET6 && ai_addr && addrlen >= (int)sizeof(sockaddr_in6)) {
+        inet_pton(AF_INET6, "::ffff:127.0.0.1", &((sockaddr_in6*)ai_addr)->sin6_addr);
+    }
+}
+
+static void RewriteUpdateHost(const char* host, void* res, int wide) {
+    if (!g_enabled || !g_tunnelOn) return;
+    if (!host || !*host || !IsTunnelHost(host)) return;
+    if (!EnsureTlsListener()) return;
+    if (wide) {
+        for (PADDRINFOW ai = (PADDRINFOW)res; ai; ai = ai->ai_next)
+            RewriteOneAddr(ai->ai_addr, ai->ai_family, ai->ai_addrlen);
+    } else {
+        for (PADDRINFOA ai = (PADDRINFOA)res; ai; ai = ai->ai_next)
+            RewriteOneAddr(ai->ai_addr, ai->ai_family, ai->ai_addrlen);
+    }
+}
+
+static int WSAAPI HookGetAddrInfo(PCSTR node, PCSTR service, const ADDRINFOA* hints, PADDRINFOA* res) {
+    if (!real_getaddrinfo) return EAI_FAIL;
+    int r = real_getaddrinfo(node, service, hints, res);
+    if (r == 0 && res) RewriteUpdateHost(node, *res, 0);
+    return r;
+}
+
+static int WSAAPI HookGetAddrInfoW(PCWSTR node, PCWSTR service, const ADDRINFOW* hints, PADDRINFOW* res) {
+    if (!real_GetAddrInfoW) return EAI_FAIL;
+    int r = real_GetAddrInfoW(node, service, hints, res);
+    if (r == 0 && res && node) {
+        char name[256];
+        if (WideCharToMultiByte(CP_UTF8, 0, node, -1, name, sizeof(name), NULL, NULL) > 0)
+            RewriteUpdateHost(name, *res, 1);
+    }
+    return r;
 }
 
 // ---------------- IAT patch (by resolved address; covers ordinal imports) ----------------
@@ -577,11 +976,13 @@ static int PatchFunction(const char* funcName, void* hook, void** realOut) {
 static DWORD WINAPI RepatchThread(LPVOID) {
     HMODULE ws = GetModuleHandleA("ws2_32.dll");
     if (!ws) ws = LoadLibraryA("ws2_32.dll");
-    const char* names[7] = { "sendto", "recvfrom", "WSASendMsg", "connect", "WSAConnect", "WSASendTo", "WSARecvFrom" };
-    void* hooks[7] = { (void*)HookSendTo, (void*)HookRecvFrom, (void*)HookWSASendMsg,
-                       (void*)HookConnect, (void*)HookWSAConnect, (void*)HookWSASendTo, (void*)HookWSARecvFrom };
-    void* targets[7];
-    for (int i = 0; i < 7; i++) targets[i] = ws ? (void*)GetProcAddress(ws, names[i]) : NULL;
+    const char* names[9] = { "sendto", "recvfrom", "WSASendMsg", "connect", "WSAConnect",
+                             "WSASendTo", "WSARecvFrom", "getaddrinfo", "GetAddrInfoW" };
+    void* hooks[9] = { (void*)HookSendTo, (void*)HookRecvFrom, (void*)HookWSASendMsg,
+                       (void*)HookConnect, (void*)HookWSAConnect, (void*)HookWSASendTo,
+                       (void*)HookWSARecvFrom, (void*)HookGetAddrInfo, (void*)HookGetAddrInfoW };
+    void* targets[9];
+    for (int i = 0; i < 9; i++) targets[i] = ws ? (void*)GetProcAddress(ws, names[i]) : NULL;
 
     HMODULE hSelf = NULL;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -599,7 +1000,7 @@ static DWORD WINAPI RepatchThread(LPVOID) {
                 bool s = false;
                 for (int k = 0; k < seenN; k++) if (seen[k] == (ULONG_PTR)mods[m]) { s = true; break; }
                 if (s) continue;
-                for (int i = 0; i < 7; i++)
+                for (int i = 0; i < 9; i++)
                     if (targets[i] && PatchModuleIATByAddr(mods[m], (ULONG_PTR)targets[i], hooks[i])) newly++;
                 if (seenN < 4096) seen[seenN++] = (ULONG_PTR)mods[m];
             }
@@ -618,11 +1019,13 @@ static DWORD WINAPI InitWorker(LPVOID) {
     int e = PatchFunction("WSAConnect", (void*)HookWSAConnect, (void**)&real_WSAConnect);
     int f = PatchFunction("WSASendTo", (void*)HookWSASendTo, (void**)&real_WSASendTo);
     int g = PatchFunction("WSARecvFrom", (void*)HookWSARecvFrom, (void**)&real_WSARecvFrom);
+    int h = PatchFunction("getaddrinfo", (void*)HookGetAddrInfo, (void**)&real_getaddrinfo);
+    int i = PatchFunction("GetAddrInfoW", (void*)HookGetAddrInfoW, (void**)&real_GetAddrInfoW);
     ReadConfig();
     CreateThread(NULL, 0, ConfigThread, NULL, 0, NULL);
     CreateThread(NULL, 0, RepatchThread, NULL, 0, NULL);
-    Log("[hook] injected pid=%lu patched modules: sendto=%d recvfrom=%d WSASendMsg=%d connect=%d WSAConnect=%d WSASendTo=%d WSARecvFrom=%d\n",
-        GetCurrentProcessId(), a, b, c, d, e, f, g);
+    Log("[hook] injected pid=%lu patched modules: sendto=%d recvfrom=%d WSASendMsg=%d connect=%d WSAConnect=%d WSASendTo=%d WSARecvFrom=%d getaddrinfo=%d GetAddrInfoW=%d\n",
+        GetCurrentProcessId(), a, b, c, d, e, f, g, h, i);
     return 0;
 }
 
