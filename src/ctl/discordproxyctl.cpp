@@ -136,6 +136,12 @@ static bool PathIsTarget(const char* path) {
     if (g_target == 1) return IContains(path, "DiscordPhoenix");
     return IContains(path, "\\Discord\\app-");
 }
+// Phoenix runs its media/voice engine in a separate out-of-process helper
+// (discord_media.exe) that also needs the hook; normal Discord keeps voice in Discord.exe.
+static bool IsTargetExe(const char* exe) {
+    if (_stricmp(exe, "Discord.exe") == 0) return true;
+    return g_target == 1 && _stricmp(exe, "discord_media.exe") == 0;
+}
 
 static std::vector<DWORD> FindDiscordPids() {
     std::vector<DWORD> pids;
@@ -144,7 +150,7 @@ static std::vector<DWORD> FindDiscordPids() {
     PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
     if (Process32First(s, &pe)) {
         do {
-            if (_stricmp(pe.szExeFile, "Discord.exe") == 0) {
+            if (IsTargetExe(pe.szExeFile)) {
                 char path[MAX_PATH];
                 if (GetProcPath(pe.th32ProcessID, path, sizeof(path)) && PathIsTarget(path))
                     pids.push_back(pe.th32ProcessID);
@@ -359,14 +365,15 @@ static DWORD WINAPI RestartThread(LPVOID param) {
         SetWindowTextA(hStInfo, g_target ? "Discord Phoenix not found" : "Discord not found");
         return 1;
     }
-    const char* kill[] = { "Discord.exe", "Discord Phoenix Crash Handler.exe", "DiscordSystemHelper.exe" };
+    const char* kill[] = { "Discord.exe", "discord_media.exe",
+                           "Discord Phoenix Crash Handler.exe", "DiscordSystemHelper.exe" };
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (s != INVALID_HANDLE_VALUE) {
         PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
         if (Process32First(s, &pe)) {
             do {
                 bool nameMatch = false;
-                for (int i = 0; i < 3; i++)
+                for (int i = 0; i < 4; i++)
                     if (_stricmp(pe.szExeFile, kill[i]) == 0) { nameMatch = true; break; }
                 if (nameMatch) {
                     char path[MAX_PATH];
@@ -627,8 +634,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         Refresh(hwnd);
-        // Auto-inject only when the user explicitly enabled it.
-        if (IsChecked(hAuto) && g_master && g_total > 0 && g_loadedN < g_total) {
+        // Keep every target process hooked once injection is active: Phoenix spawns its
+        // voice engine (discord_media.exe) only when a call starts, after the user clicked
+        // Inject. Also honor the explicit Auto-inject-after-restart opt-in.
+        bool sticky = g_loadedN > 0;
+        if (g_master && g_total > 0 && g_loadedN < g_total && (sticky || IsChecked(hAuto))) {
             DWORD now = GetTickCount();
             if (now - g_lastInject > 3000) {
                 g_lastInject = now;

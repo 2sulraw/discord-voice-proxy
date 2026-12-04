@@ -707,6 +707,17 @@ static bool MapAndRelayAddr(SOCKET s, const sockaddr_in& d, sockaddr_in* out) {
     if (!IsPublicIPv4(d.sin_addr.s_addr) || !EnsureReady() || !g_relayPort) return false;
     sockaddr_in local; int ll = sizeof(local);
     if (getsockname(s, (sockaddr*)&local, &ll) != 0) return false;
+    if (local.sin_port == 0) {
+        // Not bound yet: connect()/sendto() would bind an ephemeral port implicitly, so do
+        // it now to learn the port the relay must deliver replies to.
+        sockaddr_in any; memset(&any, 0, sizeof(any));
+        any.sin_family = AF_INET;
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        any.sin_port = 0;
+        if (bind(s, (sockaddr*)&any, sizeof(any)) != 0) return false;
+        ll = sizeof(local);
+        if (getsockname(s, (sockaddr*)&local, &ll) != 0) return false;
+    }
     unsigned short appport = ntohs(local.sin_port);
     unsigned long long key = ((unsigned long long)d.sin_addr.s_addr << 16) | ntohs(d.sin_port);
     EnterCriticalSection(&g_lock);
@@ -717,6 +728,22 @@ static bool MapAndRelayAddr(SOCKET s, const sockaddr_in& d, sockaddr_in* out) {
     out->sin_family = AF_INET;
     out->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     out->sin_port = htons((unsigned short)g_relayPort);
+    return true;
+}
+
+// A connected UDP socket sends with send/WSASend/WSASendMsg(NULL name), which carry no
+// destination a per-send hook could rewrite. Point the connection itself at the relay;
+// replies then arrive from the relay address the socket is connected to, as the app expects.
+static bool RedirectUdpConnect(SOCKET s, const sockaddr* name, int namelen,
+                               sockaddr_storage* out, int* outlen) {
+    if (!g_enabled || !g_udpOn) return false;
+    if (!name || name->sa_family != AF_INET || namelen < (int)sizeof(sockaddr_in)) return false;
+    int type = 0; int tl = sizeof(type);
+    if (getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &tl) != 0 || type != SOCK_DGRAM) return false;
+    sockaddr_in r;
+    if (!MapAndRelayAddr(s, *(const sockaddr_in*)name, &r)) return false;
+    memcpy(out, &r, sizeof(r));
+    *outlen = sizeof(r);
     return true;
 }
 
@@ -859,6 +886,9 @@ static int WSAAPI HookConnect(SOCKET s, const sockaddr* name, int namelen) {
         if (RewriteProxyAddr(name, &ss, &sl))
             return real_connect(s, (const sockaddr*)&ss, sl);
     }
+    sockaddr_storage us; int ul = 0;
+    if (RedirectUdpConnect(s, name, namelen, &us, &ul))
+        return real_connect(s, (const sockaddr*)&us, ul);
     return real_connect(s, name, namelen);
 }
 
@@ -870,6 +900,9 @@ static int WSAAPI HookWSAConnect(SOCKET s, const sockaddr* name, int namelen,
         if (RewriteProxyAddr(name, &ss, &sl))
             return real_WSAConnect(s, (const sockaddr*)&ss, sl, cd, ce, sq, gq);
     }
+    sockaddr_storage us; int ul = 0;
+    if (RedirectUdpConnect(s, name, namelen, &us, &ul))
+        return real_WSAConnect(s, (const sockaddr*)&us, ul, cd, ce, sq, gq);
     return real_WSAConnect(s, name, namelen, cd, ce, sq, gq);
 }
 
@@ -1040,11 +1073,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     char* ds = strrchr(dll, '\\'); if (ds) *ds = 0;
     snprintf(g_logPath, MAX_PATH, "%s\\voicehook.log", dll);
 
-    // Only act inside Discord's main executable.
+    // Only act inside Discord's executables. Normal Discord runs voice in a renderer
+    // (Discord.exe); Discord Phoenix runs its media/voice engine in a separate
+    // out-of-process helper, discord_media.exe, so it must be hooked too.
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
     wchar_t* slash = wcsrchr(exe, L'\\');
     const wchar_t* name = slash ? slash + 1 : exe;
-    if (_wcsicmp(name, L"Discord.exe") != 0) return TRUE;
+    if (_wcsicmp(name, L"Discord.exe") != 0 &&
+        _wcsicmp(name, L"discord_media.exe") != 0) return TRUE;
 
     // Do all work off the loader lock.
     SetDefaultAddrs(); // safe defaults until ReadConfig() runs

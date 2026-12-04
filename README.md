@@ -21,7 +21,8 @@ small hook DLL into **every** `Discord.exe` process and patches the socket APIs 
   the hook, so **Restart Discord** launches the client with
   `--proxy-server=socks5://<Media SOCKS5>`. Add the same switch to the shortcut to fix normal
   launches (the root launcher forwards it).
-- Works with the **official Discord** client and **Discord Phoenix**.
+- Works with the **official Discord** client and **Discord Phoenix**. Phoenix runs voice in a
+  separate out-of-process engine (`discord_media.exe`), which the control panel injects too.
 - Low resource use (native Win32 control panel, no Electron/Node).
 - All endpoints editable in the UI and persisted in the registry.
 - Auto-inject is **opt-in** (off by default).
@@ -66,6 +67,9 @@ send that connection to a different proxy that allows 2083.
 ## How it works
 
 - `discord_hook.dll` is loaded into each `Discord.exe` process (main, renderers, utilities).
+  For Discord Phoenix it is also loaded into `discord_media.exe`, the separate
+  out-of-process voice/media engine; the control panel keeps newly spawned target processes
+  injected once injection is active.
 - On load it patches the IAT entries for:
   - `connect`, `WSAConnect` — TCP rewrite,
   - `sendto`, `recvfrom`, `WSASendMsg`, `WSASendTo`, `WSARecvFrom` — UDP media relay.
@@ -136,7 +140,7 @@ g++ -O2 -mwindows -static -s -o discord-voice-proxy.exe src\ctl\discordproxyctl.
 ## Limitations
 
 - Windows only.
-- The hook acts only inside `Discord.exe` processes.
+- The hook acts only inside Discord processes (`Discord.exe`, and `discord_media.exe` for Phoenix).
 - Only public IPv4 media destinations are relayed (LAN/loopback traffic is left alone).
 - Voice media needs SOCKS5; an HTTP proxy alone cannot carry UDP.
 - The update tunnel only handles **IPv4** and only update/CDN hosts, and relies on the
