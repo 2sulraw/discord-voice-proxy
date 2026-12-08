@@ -26,18 +26,18 @@ if defined MINGW_BIN (
 if not exist "%BUILD%" mkdir "%BUILD%"
 
 echo [1/3] hook DLL
-%CXX% -shared -O2 -static -o "%BUILD%\discord_hook.dll" "%SRC%\version_proxy\version_proxy.cpp" -lws2_32 -lpsapi -ladvapi32
+%CXX% -shared -O2 -static -s -o "%BUILD%\discord_hook.dll" "%SRC%\version_proxy\version_proxy.cpp" -lws2_32 -lpsapi -ladvapi32
 if errorlevel 1 goto fail
 
 echo [2/3] injector
-%CC% -O2 -o "%BUILD%\injector.exe" "%SRC%\version_proxy\injector.c"
+%CC% -O2 -static -s -o "%BUILD%\injector.exe" "%SRC%\version_proxy\injector.c"
 if errorlevel 1 goto fail
 
 echo [3/3] control panel
 pushd "%SRC%\ctl"
 %RC% resource.rc -O coff -o resource.o
 popd
-%CXX% -O2 -mwindows -o "%BUILD%\discord-voice-proxy.exe" "%SRC%\ctl\discordproxyctl.cpp" "%SRC%\ctl\resource.o" -lcomctl32 -ladvapi32 -luser32 -lgdi32 -lshell32
+%CXX% -O2 -mwindows -static -s -o "%BUILD%\discord-voice-proxy.exe" "%SRC%\ctl\discordproxyctl.cpp" "%SRC%\ctl\resource.o" -lcomctl32 -ladvapi32 -luser32 -lgdi32 -lshell32
 if errorlevel 1 goto fail
 
 echo Build OK: discord_hook.dll, injector.exe, discord-voice-proxy.exe in %BUILD%
