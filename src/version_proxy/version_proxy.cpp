@@ -244,7 +244,10 @@ static SOCKET OpenProxyTunnel(const sockaddr_in& dest, const char* host) {
             return up;
         }
         closesocket(up);
-        if (proto == 1) return INVALID_SOCKET; // SOCKS5 was cached; do not fall back
+        if (proto == 1) {
+            InterlockedExchange(&g_tunnelProto, 0); // allow re-detection if proxy switched/restarted
+            return INVALID_SOCKET;
+        }
     }
 
     if (tryHttp) {
@@ -465,11 +468,13 @@ static bool EnsureTlsListener() {
 }
 
 // Establish (or re-establish) the SOCKS5 UDP ASSOCIATE. Caller holds g_lock or is init.
-static bool SocksConnect() {
+static bool SocksConnect(bool quiet = false) {
     if (g_ctrl != INVALID_SOCKET) { closesocket(g_ctrl); g_ctrl = INVALID_SOCKET; }
+    if (g_socks != INVALID_SOCKET) { closesocket(g_socks); g_socks = INVALID_SOCKET; }
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return false;
+    SetSockTimeout(s, 3000);
 
     if (connect(s, (sockaddr*)&g_socksAddr, sizeof(g_socksAddr)) != 0) { closesocket(s); return false; }
 
@@ -498,28 +503,55 @@ static bool SocksConnect() {
     memcpy(&rl.sin_port, pb, 2);
     if (rl.sin_addr.s_addr == 0) rl.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
+    SetSockTimeout(s, 0);
     g_socksRelay = rl;
     g_ctrl = s;
 
-    if (g_socks != INVALID_SOCKET) { closesocket(g_socks); g_socks = INVALID_SOCKET; }
     g_socks = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_socks == INVALID_SOCKET) return false;
+    if (g_socks == INVALID_SOCKET) {
+        closesocket(g_ctrl); g_ctrl = INVALID_SOCKET;
+        return false;
+    }
     connect(g_socks, (sockaddr*)&g_socksRelay, sizeof(g_socksRelay));
-    Log("[hook] socks associate ok, relay=%s:%d\n",
-        inet_ntoa(g_socksRelay.sin_addr), ntohs(g_socksRelay.sin_port));
+    if (!quiet) {
+        Log("[hook] socks associate ok, relay=%s:%d\n",
+            inet_ntoa(g_socksRelay.sin_addr), ntohs(g_socksRelay.sin_port));
+    }
     return true;
 }
 
 static DWORD WINAPI RelayThread(LPVOID) {
     char buf[65536];
     char out[65536 + 16];
+    ULONGLONG lastRetry = 0;
+    bool downLogged = (g_ctrl == INVALID_SOCKET);
     for (;;) {
         if (InterlockedExchange(&g_socksDirty, 0)) {
             EnterCriticalSection(&g_lock);
             Log("[hook] socks endpoint changed, re-associating\n");
-            SocksConnect();
+            bool ok = SocksConnect();
+            downLogged = !ok;
+            lastRetry = GetTickCount64();
             LeaveCriticalSection(&g_lock);
         }
+
+        // Automatically recover if the proxy disconnected or was offline at startup.
+        if (g_ctrl == INVALID_SOCKET || g_socks == INVALID_SOCKET) {
+            ULONGLONG now = GetTickCount64();
+            if (now - lastRetry >= 1500) {
+                lastRetry = now;
+                EnterCriticalSection(&g_lock);
+                bool ok = SocksConnect();
+                if (!ok && !downLogged) {
+                    Log("[hook] socks proxy unreachable, retrying automatically...\n");
+                    downLogged = true;
+                } else if (ok) {
+                    downLogged = false;
+                }
+                LeaveCriticalSection(&g_lock);
+            }
+        }
+
         fd_set rd; FD_ZERO(&rd);
         FD_SET(g_relay, &rd);
         if (g_socks != INVALID_SOCKET) FD_SET(g_socks, &rd);
@@ -534,7 +566,10 @@ static DWORD WINAPI RelayThread(LPVOID) {
             if (r <= 0) {
                 EnterCriticalSection(&g_lock);
                 Log("[hook] control closed, re-associating\n");
-                SocksConnect();
+                lastRetry = GetTickCount64();
+                bool ok = SocksConnect();
+                downLogged = !ok;
+                if (!ok) Log("[hook] socks proxy unreachable, retrying automatically...\n");
                 LeaveCriticalSection(&g_lock);
             }
         }
@@ -543,6 +578,16 @@ static DWORD WINAPI RelayThread(LPVOID) {
             sockaddr_in from; int fl = sizeof(from);
             int r = recvfrom(g_relay, buf, sizeof(buf), 0, (sockaddr*)&from, &fl);
             if (r > 0) {
+                if (g_ctrl == INVALID_SOCKET || g_socks == INVALID_SOCKET) {
+                    ULONGLONG now = GetTickCount64();
+                    if (now - lastRetry >= 500) {
+                        lastRetry = now;
+                        EnterCriticalSection(&g_lock);
+                        bool ok = SocksConnect();
+                        downLogged = !ok;
+                        LeaveCriticalSection(&g_lock);
+                    }
+                }
                 unsigned short appport = ntohs(from.sin_port);
                 sockaddr_in dest; memset(&dest, 0, sizeof(dest));
                 bool has = false;
@@ -555,14 +600,31 @@ static DWORD WINAPI RelayThread(LPVOID) {
                     memcpy(out + 4, &dest.sin_addr.s_addr, 4);
                     memcpy(out + 8, &dest.sin_port, 2);
                     memcpy(out + 10, buf, r);
-                    send(g_socks, out, 10 + r, 0);
+                    if (send(g_socks, out, 10 + r, 0) == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
+                        EnterCriticalSection(&g_lock);
+                        Log("[hook] socks udp send error (%d), resetting association\n", WSAGetLastError());
+                        if (g_ctrl != INVALID_SOCKET) { closesocket(g_ctrl); g_ctrl = INVALID_SOCKET; }
+                        if (g_socks != INVALID_SOCKET) { closesocket(g_socks); g_socks = INVALID_SOCKET; }
+                        downLogged = true;
+                        LeaveCriticalSection(&g_lock);
+                    }
                 }
             }
         }
 
         if (g_socks != INVALID_SOCKET && FD_ISSET(g_socks, &rd)) {
             int r = recv(g_socks, buf, sizeof(buf), 0);
-            if (r > 10) {
+            if (r == SOCKET_ERROR) {
+                int err = WSAGetLastError();
+                if (err == WSAECONNRESET) {
+                    EnterCriticalSection(&g_lock);
+                    Log("[hook] socks udp relay reset, re-associating\n");
+                    lastRetry = GetTickCount64();
+                    bool ok = SocksConnect();
+                    downLogged = !ok;
+                    LeaveCriticalSection(&g_lock);
+                }
+            } else if (r > 10) {
                 int atyp = (unsigned char)buf[3];
                 if (atyp == 1) {
                     sockaddr_in src; memset(&src, 0, sizeof(src)); src.sin_family = AF_INET;
@@ -608,7 +670,9 @@ static bool DoInit() {
     }
     if (!bound) { closesocket(g_relay); g_relay = INVALID_SOCKET; return false; }
 
-    if (!SocksConnect()) { closesocket(g_relay); g_relay = INVALID_SOCKET; return false; }
+    if (!SocksConnect()) {
+        Log("[hook] initial socks associate failed, relay thread will keep retrying\n");
+    }
 
     g_thr = CreateThread(NULL, 0, RelayThread, NULL, 0, NULL);
     Log("[hook] relay up on 127.0.0.1:%d (thread=%p)\n", g_relayPort, (void*)g_thr);
